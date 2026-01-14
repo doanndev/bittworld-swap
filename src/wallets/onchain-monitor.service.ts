@@ -426,6 +426,32 @@ export class OnchainMonitorService {
   }
 
   /**
+   * Detect Solana network from RPC URL
+   * Returns: 'devnet' | 'testnet' | 'mainnet'
+   * 
+   * Note: This uses simple string matching. For more accuracy, you could
+   * query the RPC endpoint using connection.getGenesisHash() and compare
+   * with known genesis hashes, but that adds an extra RPC call.
+   */
+  private detectSolanaNetwork(rpcUrl: string): 'devnet' | 'testnet' | 'mainnet' {
+    const urlLower = rpcUrl.toLowerCase();
+    
+    if (urlLower.includes('devnet')) {
+      return 'devnet';
+    }
+    
+    if (urlLower.includes('testnet')) {
+      return 'testnet';
+    }
+    
+    // Default to mainnet if not explicitly devnet/testnet
+    // This includes:
+    // - https://api.mainnet-beta.solana.com
+    // - Custom RPC endpoints (Helius, QuickNode, etc.)
+    return 'mainnet';
+  }
+
+  /**
    * Lấy transactions từ Solana
    */
   private async getSolanaTransactions(
@@ -437,25 +463,50 @@ export class OnchainMonitorService {
     const solscanApiKey = this.configService.get<string>('SOLSCAN_API_KEY');
     const solanaRpcUrl = this.configService.get<string>('SOLANA_RPC_URL') || 'https://api.mainnet-beta.solana.com';
 
-    try {
-      if (solscanApiKey && !hasConflict) {
-        // Sử dụng Solscan API
-        const limit = hasConflict ? 500 : 100;
-        const response = await fetch(
-          `https://api.solscan.io/account/transaction?account=${address}&limit=${limit}`,
-          {
-            headers: { 'token': solscanApiKey },
-          },
-        );
+    // Detect network from RPC URL
+    const network = this.detectSolanaNetwork(solanaRpcUrl);
+    const isDevnet = network === 'devnet';
+    const isTestnet = network === 'testnet';
+    const isMainnet = network === 'mainnet';
+    
+    // Log detected network for debugging
+    this.logger.debug(`Network detection from RPC URL: ${solanaRpcUrl}`);
+    this.logger.debug(`Detected network: ${network.toUpperCase()}`);
 
-        if (response.ok) {
-          const data = await response.json();
-          // Parse Solscan response và convert sang Transaction[]
-          // Implementation sẽ phụ thuộc vào format response của Solscan
+    try {
+      // Try Solscan API first (only for mainnet, devnet/testnet Solscan API may not be reliable)
+      if (solscanApiKey && !hasConflict && isMainnet) {
+        try {
+          const limit = hasConflict ? 500 : 100;
+          const solscanUrl = `https://api.solscan.io/account/transaction?account=${address}&limit=${limit}`;
+
+          this.logger.log(`Attempting Solscan API for ${address}...`);
+
+          const response = await fetch(solscanUrl, {
+            headers: { 'token': solscanApiKey },
+            signal: AbortSignal.timeout(10000), // 10 second timeout
+          });
+
+          if (response.ok) {
+            const data = await response.json();
+            this.logger.log(`Solscan API response received for ${address}`);
+            // Parse Solscan response và convert sang Transaction[]
+            // Implementation sẽ phụ thuộc vào format response của Solscan
+            // For now, fall through to RPC method
+          } else {
+            this.logger.warn(`Solscan API returned status ${response.status}, falling back to RPC`);
+          }
+        } catch (solscanError: any) {
+          // Solscan API failed, fallback to RPC
+          this.logger.warn(`Solscan API failed: ${solscanError.message}, falling back to RPC`);
         }
+      } else if (solscanApiKey && !hasConflict && (isDevnet || isTestnet)) {
+        // Devnet/Testnet: Skip Solscan API (may not be available or reliable)
+        this.logger.log(`Skipping Solscan API for ${isDevnet ? 'DEVNET' : 'TESTNET'}, using RPC directly`);
       }
 
       // Fallback: Sử dụng RPC
+      this.logger.log(`Using Solana RPC: ${solanaRpcUrl} (${isDevnet ? 'DEVNET' : isTestnet ? 'TESTNET' : 'MAINNET'})`);
       const connection = new Connection(solanaRpcUrl, 'confirmed');
       const publicKey = new PublicKey(address);
       const limit = hasConflict ? 500 : 100;
@@ -471,20 +522,65 @@ export class OnchainMonitorService {
             // Parse Solana transaction để extract token transfers
             const preBalances = tx.meta.preBalances || [];
             const postBalances = tx.meta.postBalances || [];
-            const accountKeys = tx.transaction.message.getAccountKeys();
+            
+            // Safely get account keys - getAccountKeys() returns MessageAccountKeys which is iterable
+            let accountKeys: any = null;
+            try {
+              accountKeys = tx.transaction.message.getAccountKeys();
+            } catch (error) {
+              this.logger.warn(`Error getting account keys for tx ${sig.signature}: ${error.message}`);
+              continue;
+            }
+
+            if (!accountKeys) {
+              continue;
+            }
+
+            // Get static keys array (main account keys)
+            const staticKeys = accountKeys.staticKeys || [];
+            const maxLength = Math.min(staticKeys.length, preBalances.length, postBalances.length);
 
             // Check SOL native transfers
-            for (let i = 0; i < accountKeys.length; i++) {
-              if (accountKeys[i].toBase58() === address) {
+            for (let i = 0; i < maxLength; i++) {
+              // Safely get account key
+              const accountKey = staticKeys[i];
+              if (!accountKey) {
+                continue;
+              }
+
+              let accountAddress: string = '';
+              try {
+                if (accountKey && typeof accountKey.toBase58 === 'function') {
+                  accountAddress = accountKey.toBase58();
+                } else {
+                  continue; // Skip if not a valid PublicKey
+                }
+              } catch (error) {
+                this.logger.warn(`Error converting account key to base58 at index ${i} for tx ${sig.signature}: ${error.message}`);
+                continue;
+              }
+
+              if (accountAddress === address) {
                 const balanceChange = postBalances[i] - preBalances[i];
                 if (balanceChange > 0) {
                   const solCoin = coins.find((c) => c.coin?.coin_symbol === 'SOL');
                   if (solCoin) {
+                    // Safely get from address (first account is usually the fee payer/sender)
+                    let fromAddress = '';
+                    try {
+                      const firstAccountKey = staticKeys[0];
+                      if (firstAccountKey && typeof firstAccountKey.toBase58 === 'function') {
+                        fromAddress = firstAccountKey.toBase58();
+                      }
+                    } catch (error) {
+                      // If can't get from address, leave it empty
+                    }
+
                     transactions.push({
                       hash: sig.signature,
                       timestamp: sig.blockTime || Math.floor(Date.now() / 1000),
                       amount: (balanceChange / 1e9).toString(), // Convert lamports to SOL
-                      from: tx.transaction.message.getAccountKeys()[0]?.toBase58() || '',
+                      from: fromAddress,
                       to: address,
                       coinSymbol: 'SOL',
                       coinId: solCoin.cn_coin_id,

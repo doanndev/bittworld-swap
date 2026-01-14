@@ -16,15 +16,15 @@ export class UsersController {
       // Set http-only cookies
       res.cookie('access_token', result.accessToken, {
         httpOnly: true,
-        secure: process.env.NODE_ENV === 'production', // chỉ gửi qua HTTPS trong production
-        sameSite: 'strict',
+        secure: true, // chỉ gửi qua HTTPS trong production
+        sameSite: 'none',
         maxAge: 15 * 60 * 1000, // 15 phút
       });
 
       res.cookie('refresh_token', result.refreshToken, {
         httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        sameSite: 'strict',
+        secure: true, // chỉ gửi qua HTTPS trong production
+        sameSite: 'none',
         maxAge: 7 * 24 * 60 * 60 * 1000, // 7 ngày
       });
 

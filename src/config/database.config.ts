@@ -34,7 +34,7 @@ export const databaseConfig = (configService: ConfigService): TypeOrmModuleOptio
     password: configService.get('DB_PASSWORD', 'postgres'),
     database: configService.get('DB_DATABASE', 'my_project'),
     entities: [__dirname + '/../**/*.entity{.ts,.js}'],
-    synchronize: false,
+    synchronize: true,
     logging: false
   };
 };
